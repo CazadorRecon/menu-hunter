@@ -1,0 +1,850 @@
+#!/usr/bin/env bash
+# menu-hunter - Menu interactivo de herramientas Kali por categorias
+# Para Kali NetHunter (chroot en Termux / Android) u otro Debian/Kali.
+# Uso: menu-hunter        Menu interactivo
+#      menu-hunter -h     Ayuda
+#      menu-hunter -v     Version
+
+set -uo pipefail
+
+VERSION="2.0"
+PROG="menu-hunter"
+
+# ---------------------------------------------------------------------------
+# Colores (desactivados con NO_COLOR, TERM=dumb o salida que no es terminal)
+# ---------------------------------------------------------------------------
+RED='' GREEN='' YELLOW='' BLUE='' CYAN='' BOLD='' NC=''
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != "dumb" ]]; then
+    RED=$'\033[0;31m'
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[1;33m'
+    BLUE=$'\033[0;34m'
+    CYAN=$'\033[0;36m'
+    BOLD=$'\033[1m'
+    NC=$'\033[0m'
+fi
+
+msg()  { printf '%b\n' "$*"; }
+info() { msg "${CYAN}[i]${NC} $*"; }
+ok()   { msg "${GREEN}[+]${NC} $*"; }
+warn() { msg "${YELLOW}[!]${NC} $*"; }
+err()  { msg "${RED}[-]${NC} $*" >&2; }
+
+# ---------------------------------------------------------------------------
+# Terminal: ancho adaptable a pantallas moviles
+# ---------------------------------------------------------------------------
+term_cols() {
+    local c=''
+    if [[ -t 1 ]] && command -v tput >/dev/null 2>&1; then
+        c=$(tput cols 2>/dev/null) || c=''
+    fi
+    [[ "$c" =~ ^[0-9]+$ ]] || c="${COLUMNS:-}"
+    [[ "$c" =~ ^[0-9]+$ ]] || c=42
+    (( c > 64 )) && c=64
+    (( c < 30 )) && c=30
+    printf '%s\n' "$c"
+    return 0
+}
+
+term_lines() {
+    local l=''
+    if [[ -t 1 ]] && command -v tput >/dev/null 2>&1; then
+        l=$(tput lines 2>/dev/null) || l=''
+    fi
+    [[ "$l" =~ ^[0-9]+$ ]] || l="${LINES:-}"
+    [[ "$l" =~ ^[0-9]+$ ]] || l=24
+    (( l < 10 )) && l=24
+    printf '%s\n' "$l"
+    return 0
+}
+
+repeat_char() {
+    # repeat_char CHAR N
+    local ch="$1" n="$2" out=''
+    (( n < 0 )) && n=0
+    printf -v out '%*s' "$n" ''
+    printf '%s' "${out// /$ch}"
+    return 0
+}
+
+clear_screen() {
+    if [[ -t 1 ]]; then
+        printf '\033[H\033[2J'
+    fi
+    return 0
+}
+
+banner() {
+    local w inner title pad left right
+    w=$(term_cols)
+    inner=$(( w - 2 ))
+    title="MENU HUNTER - NetHunter"
+    (( ${#title} > inner )) && title="MENU HUNTER"
+    pad=$(( inner - ${#title} ))
+    left=$(( pad / 2 ))
+    right=$(( pad - left ))
+    msg "${CYAN}╔$(repeat_char '═' "$inner")╗${NC}"
+    msg "${CYAN}║${NC}$(repeat_char ' ' "$left")${BOLD}${title}${NC}$(repeat_char ' ' "$right")${CYAN}║${NC}"
+    msg "${CYAN}╚$(repeat_char '═' "$inner")╝${NC}"
+}
+
+# ---------------------------------------------------------------------------
+# Paginador: less -R > more > cat
+# ---------------------------------------------------------------------------
+pager() {
+    if command -v less >/dev/null 2>&1; then
+        less -R
+    elif command -v more >/dev/null 2>&1; then
+        more
+    else
+        cat
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Entrada: EOF / Ctrl-D termina limpio
+# ---------------------------------------------------------------------------
+REPLY_OPT=''
+read_opt() {
+    # read_opt "prompt" -> deja la respuesta (sin espacios extremos) en REPLY_OPT
+    local prompt="$1"
+    REPLY_OPT=''
+    if ! read -r -p "$prompt" REPLY_OPT; then
+        printf '\n'
+        info "Fin de entrada. Saliendo de ${PROG}."
+        exit 0
+    fi
+    REPLY_OPT="${REPLY_OPT#"${REPLY_OPT%%[![:space:]]*}"}"
+    REPLY_OPT="${REPLY_OPT%"${REPLY_OPT##*[![:space:]]}"}"
+}
+
+pause() {
+    local _dummy=''
+    if ! read -r -p "Presiona Enter para continuar..." _dummy; then
+        printf '\n'
+        exit 0
+    fi
+}
+
+confirm() {
+    # confirm "pregunta" -> 0 si s/si/y/yes
+    local q="$1"
+    read_opt "$q [s/N]: "
+    [[ "${REPLY_OPT,,}" =~ ^(s|si|y|yes)$ ]]
+}
+
+# ---------------------------------------------------------------------------
+# root / sudo
+# ---------------------------------------------------------------------------
+as_root() {
+    if [[ "$(id -u)" -eq 0 ]]; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+    else
+        err "Necesitas ejecutar como root o instalar sudo."
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Cache de paquetes instalados (una sola consulta a dpkg-query)
+# ---------------------------------------------------------------------------
+declare -A PKG_STATE=()
+
+refresh_installed() {
+    PKG_STATE=()
+    local pkg state
+    while IFS=$'\t' read -r pkg state; do
+        [[ -n "$pkg" ]] || continue
+        pkg="${pkg%%:*}"   # quitar arquitectura (pkg:arm64)
+        PKG_STATE["$pkg"]="$state"
+    done < <(dpkg-query -W -f='${Package}\t${db:Status-Status}\n' 2>/dev/null || true)
+    return 0
+}
+
+pkg_state() {
+    # imprime: installed | config-files | other
+    local s="${PKG_STATE[${1%%:*}]:-}"
+    case "$s" in
+        installed)    printf 'installed\n' ;;
+        config-files) printf 'config-files\n' ;;
+        *)            printf 'other\n' ;;
+    esac
+}
+
+is_installed() {
+    [[ "$(pkg_state "$1")" == "installed" ]]
+}
+
+status_label() {
+    case "$(pkg_state "$1")" in
+        installed)    printf '%s' "${GREEN}[INSTALADO]${NC}" ;;
+        config-files) printf '%s' "${YELLOW}[CONFIG]${NC}" ;;
+        *)            printf '%s' "${YELLOW}[NO INSTALADO]${NC}" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Categorias y herramientas
+# ---------------------------------------------------------------------------
+list_categories() {
+    apt-cache search --names-only '^kali-tools-' 2>/dev/null \
+        | awk '{print $1}' \
+        | grep -E '^kali-tools-[A-Za-z0-9.+-]+$' \
+        | sort -u || true
+}
+
+category_tools() {
+    # Imprime (ordenado, sin duplicados) los Depends/PreDepends/Recommends del metapaquete.
+    # Omite entradas virtuales <...>, alternativas entre parentesis y el propio paquete.
+    # Las alternativas "|" se incluyen (paquetes reales).
+    local cat="$1"
+    apt-cache depends "$cat" 2>/dev/null \
+        | awk -v self="$cat" '
+            /^[[:space:]]*\|?(Pre)?Depends:/ || /^[[:space:]]*\|?Recommends:/ {
+                if ($0 ~ /</) next
+                name = $NF
+                if (name ~ /^\(/) next
+                sub(/:[A-Za-z0-9]+$/, "", name)
+                if (name == self || name == "") next
+                if (name ~ /^[A-Za-z0-9][A-Za-z0-9.+-]*$/) print name
+            }' \
+        | sort -u || true
+}
+
+count_installed() {
+    local p n=0
+    while IFS= read -r p; do
+        if [[ -n "$p" ]] && is_installed "$p"; then
+            (( n++ ))
+        fi
+    done
+    printf '%s\n' "$n"
+}
+
+count_lines() {
+    local n=0 l
+    while IFS= read -r l; do
+        [[ -n "$l" ]] && (( n++ ))
+    done
+    printf '%s\n' "$n"
+    return 0
+}
+
+disk_info() {
+    msg "${CYAN}Espacio en disco:${NC}"
+    df -h / 2>/dev/null || warn "No se pudo leer df -h /."
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Operaciones del sistema
+# ---------------------------------------------------------------------------
+op_update_safe() {
+    clear_screen
+    msg "${CYAN}=== Actualizar sistema (seguro) ===${NC}"
+    msg "Ejecuta: apt update && apt upgrade"
+    msg "(upgrade no elimina paquetes)"
+    msg ""
+    disk_info
+    msg ""
+    if ! confirm "Continuar con la actualizacion?"; then
+        warn "Cancelado."
+        pause
+        return 0
+    fi
+    if as_root apt update; then
+        as_root apt upgrade -y || warn "apt upgrade termino con error."
+    else
+        warn "apt update termino con error."
+    fi
+    refresh_installed
+    pause
+}
+
+op_full_upgrade() {
+    clear_screen
+    msg "${CYAN}=== Actualizacion completa (full-upgrade) ===${NC}"
+    warn "apt full-upgrade puede ELIMINAR paquetes para resolver dependencias."
+    warn "En Kali Rolling (NetHunter) puede haber conflictos de dependencias"
+    warn "y ocupar bastante almacenamiento y datos moviles."
+    msg "Si solo quieres actualizar sin quitar nada, usa 'U) Actualizar (seguro)'."
+    msg ""
+    disk_info
+    msg ""
+    if ! confirm "Seguro que quieres ejecutar apt full-upgrade?"; then
+        warn "Cancelado."
+        pause
+        return 0
+    fi
+    if as_root apt update; then
+        as_root apt full-upgrade -y || warn "apt full-upgrade termino con error."
+    else
+        warn "apt update termino con error."
+    fi
+    refresh_installed
+    pause
+}
+
+op_install_default() {
+    clear_screen
+    msg "${CYAN}=== Instalar kali-linux-default ===${NC}"
+    warn "kali-linux-default es un metapaquete grande (varios GB)."
+    warn "Puede tardar mucho, consumir datos moviles y provocar conflictos"
+    warn "de dependencias en Kali Rolling."
+    msg ""
+    disk_info
+    msg ""
+    if ! confirm "Instalar kali-linux-default?"; then
+        warn "Cancelado."
+        pause
+        return 0
+    fi
+    if confirm "Instalar sin paquetes recomendados (--no-install-recommends, ocupa menos)?"; then
+        as_root apt install -y --no-install-recommends kali-linux-default || warn "La instalacion termino con error."
+    else
+        as_root apt install -y kali-linux-default || warn "La instalacion termino con error."
+    fi
+    refresh_installed
+    pause
+}
+
+op_list_installed() {
+    {
+        dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Version}\n' 2>/dev/null \
+            | awk -F'\t' '$1 == "installed" { printf "%-40s %s\n", $2, $3 }' \
+            | sort
+    } | pager || true
+}
+
+find_cazador() {
+    local p
+    for p in "${HOME:-}/CazadorRecon-Termux/cazadorrecon.py" "/home/kali/CazadorRecon-Termux/cazadorrecon.py"; do
+        if [[ -f "$p" ]]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+op_cazador() {
+    local p
+    if ! p=$(find_cazador); then
+        err "No se encontro CazadorRecon."
+        pause
+        return 0
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        err "python3 no esta instalado."
+        pause
+        return 0
+    fi
+    clear_screen
+    python3 "$p" || warn "CazadorRecon termino con error."
+    pause
+}
+
+# ---------------------------------------------------------------------------
+# Ejecutar herramienta: descubrir binarios reales con dpkg -L
+# ---------------------------------------------------------------------------
+tool_binaries() {
+    local tool="$1" f cmd
+    while IFS= read -r f; do
+        [[ "$f" =~ ^/(usr/)?(local/)?s?bin/[^/]+$ || "$f" =~ ^/usr/games/[^/]+$ ]] || continue
+        if [[ -f "$f" && -x "$f" ]]; then
+            printf '%s\n' "$f"
+        fi
+    done < <(dpkg -L "$tool" 2>/dev/null || true)
+    if cmd=$(command -v -- "$tool" 2>/dev/null) && [[ -n "$cmd" && "$cmd" == /* ]]; then
+        printf '%s\n' "$cmd"
+    fi
+    return 0
+}
+
+show_help_of() {
+    local bin="$1" out
+    if out=$("$bin" --help 2>&1) && [[ -n "$out" ]]; then
+        printf '%s\n' "$out" | pager
+        return 0
+    fi
+    if out=$("$bin" -h 2>&1) && [[ -n "$out" ]]; then
+        printf '%s\n' "$out" | pager
+        return 0
+    fi
+    if [[ -n "${out:-}" ]]; then
+        printf '%s\n' "$out" | pager
+        return 0
+    fi
+    warn "El comando no mostro ayuda con --help ni -h."
+}
+
+run_tool() {
+    local tool="$1"
+    if ! is_installed "$tool"; then
+        warn "'$tool' no esta instalado. Instalalo primero."
+        return 0
+    fi
+    local -a bins=()
+    local b
+    while IFS= read -r b; do
+        [[ -n "$b" ]] && bins+=("$b")
+    done < <(tool_binaries "$tool" | sort -u)
+    if (( ${#bins[@]} == 0 )); then
+        warn "No se encontro ningun ejecutable para '$tool' (puede ser una libreria, datos o una GUI)."
+        return 0
+    fi
+
+    local chosen=''
+    if (( ${#bins[@]} == 1 )); then
+        chosen="${bins[0]}"
+    else
+        msg "${CYAN}Ejecutables de ${tool}:${NC}"
+        local i
+        for i in "${!bins[@]}"; do
+            msg "  ${GREEN}$(( i + 1 )))${NC} ${bins[$i]}"
+        done
+        msg "  ${BLUE}B)${NC} Cancelar"
+        read_opt "Elige un ejecutable: "
+        if [[ "${REPLY_OPT,,}" == "b" ]]; then return 0; fi
+        if [[ "$REPLY_OPT" =~ ^[0-9]+$ ]] && (( 10#$REPLY_OPT >= 1 && 10#$REPLY_OPT <= ${#bins[@]} )); then
+            chosen="${bins[$(( 10#$REPLY_OPT - 1 ))]}"
+        else
+            err "Opcion invalida."
+            return 0
+        fi
+    fi
+
+    while true; do
+        msg ""
+        msg "${CYAN}Comando: ${chosen}${NC}"
+        msg "  ${GREEN}1)${NC} Mostrar ayuda (--help / -h)"
+        msg "  ${GREEN}2)${NC} Ejecutar con argumentos"
+        msg "  ${GREEN}3)${NC} Ejecutar sin argumentos"
+        msg "  ${BLUE}B)${NC} Volver"
+        read_opt "Opcion: "
+        local args=''
+        case "${REPLY_OPT,,}" in
+            1) show_help_of "$chosen"; return 0 ;;
+            2)
+                read_opt "Argumentos para $(basename -- "$chosen"): "
+                args="$REPLY_OPT"
+                if [[ -n "$args" ]]; then
+                    # Division intencional: varios argumentos separados por espacios.
+                    # shellcheck disable=SC2086
+                    "$chosen" $args
+                else
+                    warn "Sin argumentos. Usa la opcion 3 si quieres ejecutarlo sin argumentos."
+                fi
+                return 0
+                ;;
+            3)
+                warn "Algunas herramientas inician servidores o escaneos al ejecutarse sin argumentos."
+                if confirm "Ejecutar '$(basename -- "$chosen")' sin argumentos?"; then
+                    "$chosen"
+                else
+                    warn "Cancelado."
+                fi
+                return 0
+                ;;
+            b|0) return 0 ;;
+            *) err "Opcion invalida." ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Instalar / desinstalar
+# ---------------------------------------------------------------------------
+install_pkg() {
+    local tool="$1"
+    if is_installed "$tool"; then
+        ok "'$tool' ya esta instalado."
+        return 0
+    fi
+    msg "  ${GREEN}1)${NC} Instalar (estandar, con recomendados)"
+    msg "  ${GREEN}2)${NC} Instalar sin recomendados (--no-install-recommends, ocupa menos)"
+    msg "  ${BLUE}B)${NC} Cancelar"
+    read_opt "Opcion: "
+    case "$REPLY_OPT" in
+        1) as_root apt install -y -- "$tool" || warn "La instalacion termino con error." ;;
+        2) as_root apt install -y --no-install-recommends -- "$tool" || warn "La instalacion termino con error." ;;
+        *) warn "Cancelado."; return 0 ;;
+    esac
+    refresh_installed
+    if is_installed "$tool"; then ok "'$tool' instalado."; else warn "'$tool' no quedo instalado."; fi
+    return 0
+}
+
+remove_pkg() {
+    local tool="$1" st
+    st=$(pkg_state "$tool")
+    if [[ "$st" == "other" ]]; then
+        warn "'$tool' no esta instalado."
+        return 0
+    fi
+    if ! confirm "Desinstalar '$tool' (apt remove)?"; then
+        warn "Cancelado."
+        return 0
+    fi
+    as_root apt remove -y -- "$tool" || warn "apt remove termino con error."
+    refresh_installed
+    if [[ "$(pkg_state "$tool")" == "config-files" ]]; then
+        if confirm "Eliminar tambien sus archivos de configuracion (apt purge)?"; then
+            as_root apt purge -y -- "$tool" || warn "apt purge termino con error."
+            refresh_installed
+        fi
+    fi
+    if is_installed "$tool"; then warn "'$tool' sigue instalado."; else ok "'$tool' desinstalado."; fi
+    return 0
+}
+
+install_category() {
+    local cat="$1"
+    shift
+    local -a missing=()
+    local t
+    for t in "$@"; do
+        is_installed "$t" || missing+=("$t")
+    done
+    if (( ${#missing[@]} == 0 )); then
+        ok "Todas las herramientas de esta categoria ya estan instaladas."
+        return 0
+    fi
+    msg "${YELLOW}Faltan ${#missing[@]} paquete(s) de ${cat}:${NC}"
+    printf '  %s\n' "${missing[@]}"
+    disk_info
+    warn "Instalar una categoria completa puede ocupar mucho espacio."
+    if ! confirm "Instalar los ${#missing[@]} paquetes que faltan?"; then
+        warn "Cancelado."
+        return 0
+    fi
+    if confirm "Sin paquetes recomendados (--no-install-recommends)?"; then
+        as_root apt install -y --no-install-recommends -- "${missing[@]}" || warn "La instalacion termino con error."
+    else
+        as_root apt install -y -- "${missing[@]}" || warn "La instalacion termino con error."
+    fi
+    refresh_installed
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Menu de acciones de una herramienta
+# ---------------------------------------------------------------------------
+ACTION_QUIT=0
+
+tool_menu() {
+    local tool="$1"
+    ACTION_QUIT=0
+    while true; do
+        msg ""
+        msg "${CYAN}Herramienta: ${BOLD}${tool}${NC}  $(status_label "$tool")"
+        msg "  ${GREEN}1)${NC} Ver informacion"
+        msg "  ${GREEN}2)${NC} Instalar"
+        msg "  ${GREEN}3)${NC} Ejecutar"
+        msg "  ${GREEN}4)${NC} Desinstalar"
+        msg "  ${BLUE}B)${NC} Volver"
+        msg "  ${RED}0)${NC} Salir"
+        read_opt "Opcion: "
+        case "${REPLY_OPT,,}" in
+            1)
+                if ! apt-cache show -- "$tool" 2>/dev/null | pager; then
+                    warn "Sin informacion para '$tool'."
+                fi
+                ;;
+            2) install_pkg "$tool"; pause ;;
+            3) run_tool "$tool"; pause ;;
+            4) remove_pkg "$tool"; pause ;;
+            b) return 0 ;;
+            0|q) ACTION_QUIT=1; return 0 ;;
+            *) err "Opcion invalida." ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Lista de herramientas de una categoria
+# ---------------------------------------------------------------------------
+show_tools() {
+    local cat="$1"
+    local name="${cat#kali-tools-}"
+    local filter="all"   # all | installed | missing
+    local page=0
+    local -a all_tools=() view=()
+    local t
+
+    refresh_installed
+    while IFS= read -r t; do
+        [[ -n "$t" ]] && all_tools+=("$t")
+    done < <(category_tools "$cat")
+
+    if (( ${#all_tools[@]} == 0 )); then
+        clear_screen
+        msg "${CYAN}=== ${name} ===${NC}"
+        warn "No hay herramientas en esta categoria o no esta disponible."
+        pause
+        return 0
+    fi
+
+    while true; do
+        view=()
+        local inst=0
+        for t in "${all_tools[@]}"; do
+            if is_installed "$t"; then
+                (( inst++ ))
+                [[ "$filter" == "missing" ]] && continue
+            else
+                [[ "$filter" == "installed" ]] && continue
+            fi
+            view+=("$t")
+        done
+
+        local per_page total_pages start end
+        per_page=$(( $(term_lines) - 12 ))
+        (( per_page < 5 )) && per_page=5
+        if [[ "${MENU_HUNTER_PAGE_SIZE:-}" =~ ^[0-9]+$ ]] && (( MENU_HUNTER_PAGE_SIZE >= 1 )); then
+            per_page=$MENU_HUNTER_PAGE_SIZE
+        fi
+        total_pages=$(( (${#view[@]} + per_page - 1) / per_page ))
+        (( total_pages < 1 )) && total_pages=1
+        (( page >= total_pages )) && page=$(( total_pages - 1 ))
+        (( page < 0 )) && page=0
+        start=$(( page * per_page ))
+        end=$(( start + per_page ))
+        (( end > ${#view[@]} )) && end=${#view[@]}
+
+        clear_screen
+        local fname
+        case "$filter" in
+            installed) fname="solo instaladas" ;;
+            missing)   fname="solo no instaladas" ;;
+            *)         fname="todas" ;;
+        esac
+        msg "${CYAN}=== ${name} ===${NC}  ${GREEN}${inst}/${#all_tools[@]} instaladas${NC}  [filtro: ${fname}]"
+        if (( total_pages > 1 )); then
+            msg "${BLUE}Pagina $(( page + 1 ))/${total_pages}${NC}"
+        fi
+        msg ""
+        if (( ${#view[@]} == 0 )); then
+            warn "Ninguna herramienta coincide con el filtro."
+        fi
+        local i
+        for (( i = start; i < end; i++ )); do
+            printf '  %b%3d)%b %-32s %b\n' "$GREEN" "$(( i + 1 ))" "$NC" "${view[$i]}" "$(status_label "${view[$i]}")"
+        done
+        msg ""
+        if (( total_pages > 1 )); then
+            msg "  ${BLUE}N)${NC} Pagina siguiente   ${BLUE}P)${NC} Pagina anterior"
+        fi
+        msg "  ${BLUE}F)${NC} Cambiar filtro (todas / instaladas / no instaladas)"
+        msg "  ${BLUE}A)${NC} Instalar todas las herramientas que faltan"
+        msg "  ${BLUE}B)${NC} Volver"
+        msg "  ${RED}0)${NC} Salir"
+        msg ""
+        read_opt "Selecciona una herramienta: "
+        local opt="${REPLY_OPT,,}"
+        case "$opt" in
+            0|q) exit 0 ;;
+            b) return 0 ;;
+            n) if (( page + 1 < total_pages )); then (( page++ )); fi ;;
+            p) if (( page > 0 )); then (( page-- )); fi ;;
+            f)
+                case "$filter" in
+                    all) filter="installed" ;;
+                    installed) filter="missing" ;;
+                    *) filter="all" ;;
+                esac
+                page=0
+                ;;
+            a)
+                install_category "$cat" "${all_tools[@]}"
+                pause
+                ;;
+            *)
+                if [[ "$opt" =~ ^[0-9]+$ ]] && (( 10#$opt >= 1 && 10#$opt <= ${#view[@]} )); then
+                    tool_menu "${view[$(( 10#$opt - 1 ))]}"
+                    refresh_installed
+                    if (( ACTION_QUIT )); then exit 0; fi
+                else
+                    err "Opcion invalida."
+                    sleep 1
+                fi
+                ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Busqueda
+# ---------------------------------------------------------------------------
+search_menu() {
+    read_opt "Buscar paquete (nombre o descripcion): "
+    local q="$REPLY_OPT"
+    if [[ -z "$q" ]]; then
+        warn "Busqueda vacia."
+        pause
+        return 0
+    fi
+    refresh_installed
+    local -a res=()
+    local line name desc
+    local limit=40
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        name="${line%% - *}"
+        name="${name%% *}"
+        [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9.+-]*(:[A-Za-z0-9]+)?$ ]] || continue
+        name="${name%%:*}"
+        desc="${line#* - }"
+        [[ "$desc" == "$line" ]] && desc=''
+        res+=("$name"$'\t'"$desc")
+        if (( ${#res[@]} >= limit )); then break; fi
+    done < <(apt-cache search -- "$q" 2>/dev/null || true)
+
+    if (( ${#res[@]} == 0 )); then
+        warn "Sin resultados para '$q'."
+        pause
+        return 0
+    fi
+
+    while true; do
+        clear_screen
+        msg "${CYAN}=== Resultados para '${q}' (${#res[@]}) ===${NC}"
+        msg ""
+        local i nm ds
+        for i in "${!res[@]}"; do
+            nm="${res[$i]%%$'\t'*}"
+            ds="${res[$i]#*$'\t'}"
+            printf '  %b%3d)%b %-28s %b %s\n' "$GREEN" "$(( i + 1 ))" "$NC" "$nm" "$(status_label "$nm")" "${ds:0:40}"
+        done
+        msg ""
+        msg "  ${BLUE}B)${NC} Volver"
+        msg "  ${RED}0)${NC} Salir"
+        msg ""
+        read_opt "Selecciona un paquete: "
+        local opt="${REPLY_OPT,,}"
+        case "$opt" in
+            0|q) exit 0 ;;
+            b) return 0 ;;
+            *)
+                if [[ "$opt" =~ ^[0-9]+$ ]] && (( 10#$opt >= 1 && 10#$opt <= ${#res[@]} )); then
+                    nm="${res[$(( 10#$opt - 1 ))]%%$'\t'*}"
+                    tool_menu "$nm"
+                    refresh_installed
+                    if (( ACTION_QUIT )); then exit 0; fi
+                else
+                    err "Opcion invalida."
+                    sleep 1
+                fi
+                ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Menu principal
+# ---------------------------------------------------------------------------
+main_menu() {
+    while true; do
+        clear_screen
+        banner
+        msg ""
+        msg "${YELLOW}Categorias disponibles:${NC}"
+        msg ""
+        refresh_installed
+        local -a cats=()
+        local c
+        while IFS= read -r c; do
+            [[ -n "$c" ]] && cats+=("$c")
+        done < <(list_categories)
+
+        if (( ${#cats[@]} == 0 )); then
+            warn "No se encontraron categorias kali-tools-*. Actualiza primero (opcion U)."
+        fi
+        local i tools total inst
+        for i in "${!cats[@]}"; do
+            tools=$(category_tools "${cats[$i]}")
+            total=$(printf '%s\n' "$tools" | count_lines)
+            inst=$(printf '%s\n' "$tools" | count_installed)
+            printf '  %b%3d)%b %-28s %s\n' "$GREEN" "$(( i + 1 ))" "$NC" "${cats[$i]#kali-tools-}" "(${inst}/${total})"
+        done
+        msg ""
+        msg "  ${BLUE}S)${NC} Buscar paquete"
+        msg "  ${BLUE}U)${NC} Actualizar sistema (seguro: apt update + upgrade)"
+        msg "  ${BLUE}G)${NC} Actualizacion completa (full-upgrade)"
+        msg "  ${BLUE}I)${NC} Instalar kali-linux-default"
+        msg "  ${BLUE}L)${NC} Listar paquetes instalados"
+        local caz=''
+        if caz=$(find_cazador); then
+            msg "  ${BLUE}C)${NC} Abrir CazadorRecon"
+        fi
+        msg "  ${RED}0)${NC} Salir"
+        msg ""
+        read_opt "Selecciona una opcion: "
+        local opt="${REPLY_OPT,,}"
+        case "$opt" in
+            0|q) msg "Hasta luego."; exit 0 ;;
+            s) search_menu ;;
+            u) op_update_safe ;;
+            g) op_full_upgrade ;;
+            i) op_install_default ;;
+            l) op_list_installed ;;
+            c)
+                if [[ -n "$caz" ]]; then
+                    op_cazador
+                else
+                    err "Opcion invalida."
+                    sleep 1
+                fi
+                ;;
+            *)
+                if [[ "$opt" =~ ^[0-9]+$ ]] && (( 10#$opt >= 1 && 10#$opt <= ${#cats[@]} )); then
+                    show_tools "${cats[$(( 10#$opt - 1 ))]}"
+                else
+                    err "Opcion invalida."
+                    sleep 1
+                fi
+                ;;
+        esac
+    done
+}
+
+usage() {
+    cat <<USAGE
+${PROG} ${VERSION} - Menu interactivo de herramientas Kali por categorias (NetHunter/Termux)
+
+Uso: ${PROG} [-h|--help] [-v|--version]
+
+Variables:
+  NO_COLOR=1                 Sin colores
+  MENU_HUNTER_PAGE_SIZE=N    Herramientas por pagina en la lista de una categoria
+USAGE
+}
+
+main() {
+    case "${1:-}" in
+        -h|--help) usage; exit 0 ;;
+        -v|--version) printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+        "") ;;
+        *) err "Opcion desconocida: $1"; usage >&2; exit 2 ;;
+    esac
+    if (( $# > 1 )); then
+        err "Demasiados argumentos."
+        exit 2
+    fi
+    local cmd
+    for cmd in apt-cache apt dpkg-query dpkg; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            err "No se encontro '$cmd'. ${PROG} necesita apt/dpkg (Debian, Kali o Kali NetHunter)."
+            exit 1
+        fi
+    done
+    if (( BASH_VERSINFO[0] < 4 )); then
+        err "Se requiere Bash 4 o superior."
+        exit 1
+    fi
+    main_menu
+}
+
+main "$@"
