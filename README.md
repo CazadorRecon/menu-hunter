@@ -4,6 +4,10 @@
 
 Muestra cada categoría con el conteo `(instaladas/total)` y, para cada paquete, su estado real: `[INSTALADO]`, `[NO INSTALADO]` o `[CONFIG]` (desinstalado pero con archivos de configuración).
 
+![Vista previa de menu-hunter](assets/preview.png)
+
+*Vista previa con datos de ejemplo de categorías de Kali. Izquierda: menú principal. Derecha: categoría information-gathering con los estados [INSTALADO], [NO INSTALADO] y [CONFIG].*
+
 ## Instalación
 
 Un solo comando (descarga, instala en `/usr/local/bin` y lo ejecuta):
